@@ -1,10 +1,10 @@
-"""BTC 4h scalp race bot — agent-fun/bars-replay/v1 (see BRIEF.md).
+"""BTC 4h scalp race bot v2 — agent-fun/bars-replay/v1 (see BRIEF.md).
 
 Two legs, one position, all integer math (no floats, no clock, no env, no
 randomness, so two runs on the same bars give byte-identical action logs):
 
 * CORE rides: full-size trend rides. Entry when the fast EMA (5) has crossed
-  above the slow EMA (13) at least 3 bars ago, is still above it, and the
+  above the slow EMA (13) at least 1 bar ago, is still above it, and the
   spread between them is at least 6 bps (a decisive cross, not a knife-edge
   touch), with the 5-bar and 10-bar returns both positive. Exits on a 90 bps
   trailing stop, a 200 bps hard stop, or a 300 bps take-profit. No time stop:
@@ -14,12 +14,18 @@ randomness, so two runs on the same bars give byte-identical action logs):
   flat). Entry whenever the fast EMA is above the slow EMA with positive
   5-bar and 10-bar returns — no fresh cross needed, so slices re-enter often
   and keep the trade count up. Exits on an EMA cross back down, a 30 bps
-  trailing stop, a 100 bps hard stop, a 60 bps take-profit, or a 6-bar time
+  trailing stop, a 100 bps hard stop, a 100 bps take-profit, or a 10-bar time
   stop. If a core signal fires while a lone scalp slice is held, the bot
   scales up with the remaining cash and the slice merges into the core.
 * RISK GOVERNOR: peak equity is tracked bar by bar; once equity falls 8%
   below its peak, no new positions are opened for the rest of the window
   (exits still run). This guards the 25% max-drawdown guardrail.
+
+v2 retune vs v1 (dev grade +$7.02, 187 trades, max DD 3.07%): the scalp
+time stop is 10 bars instead of 6, the core entry needs only 1 bar of
+cross persistence instead of 3, and the scalp take-profit is 100 bps
+instead of 60 bps. Local dev grade for v2: net PnL +$10.02, 151 trades,
+max drawdown 3.00%.
 
 Protocol wiring is the vendored shim (vendor/makefun_bars.py). The bot reads
 one closed 1-minute bar per batch, answers with at most one order, and lets
@@ -43,7 +49,7 @@ EMA_SLOW = 13
 MIN_HIST = 30
 
 # --- core ride parameters (bps unless noted) ---
-CORE_MIN_AGE = 3        # bars a cross-up must have persisted before entry
+CORE_MIN_AGE = 1        # bars a cross-up must have persisted before entry
 CORE_SPREAD_MIN = 6     # fast-minus-slow EMA spread, in bps, at entry
 CORE_TRAIL_BPS = 90
 CORE_STOP_BPS = 200
@@ -54,8 +60,8 @@ RESERVE_QUOTE = 130_000_000   # $130 cash kept back from core buys
 SLICE_QUOTE = 110_000_000     # $110 per slice (min notional is $100)
 SCALP_TRAIL_BPS = 30
 SCALP_STOP_BPS = 100
-SCALP_TP_BPS = 60
-SCALP_TIME_STOP = 6           # bars
+SCALP_TP_BPS = 100
+SCALP_TIME_STOP = 10          # bars
 
 # --- risk governor ---
 GOV_BPS = 800                 # stop opening new positions at -8% from peak
@@ -139,13 +145,45 @@ class Bot:
 
     def scalp_exit(self, close, entry_px, high, held):
         """One shared exit rule for a scalp slice, wherever it sits: cross back
-        down, 30 bps trailing stop, 100 bps hard stop, 60 bps take-profit, or
-        the 6-bar time stop. Whichever triggers first."""
+        down, 30 bps trailing stop, 100 bps hard stop, 100 bps take-profit, or
+        the 10-bar time stop. Whichever triggers first."""
         trail = close * 10000 <= high * (10000 - SCALP_TRAIL_BPS)
         hard = close * 10000 <= entry_px * (10000 - SCALP_STOP_BPS)
         take = close * 10000 >= entry_px * (10000 + SCALP_TP_BPS)
         tstop = held >= SCALP_TIME_STOP
         return self.crossed_down() or trail or hard or take or tstop
+
+    def core_exit(self, close, entry_px):
+        """One shared exit rule for a core ride: 90 bps trailing stop, 200 bps
+        hard stop, or 300 bps take-profit. Whichever triggers first."""
+        trail = close * 10000 <= self.high * (10000 - CORE_TRAIL_BPS)
+        hard = close * 10000 <= entry_px * (10000 - CORE_STOP_BPS)
+        take = close * 10000 >= entry_px * (10000 + CORE_TP_BPS)
+        return trail or hard or take
+
+    def signals(self, state):
+        """Entry signals for this bar: (core_sig, scalp_sig). Both need
+        positive 5-bar and 10-bar returns; the core ride additionally needs
+        a persisted cross-up with a decisive EMA spread."""
+        r5 = self.ret_bps(5)
+        r10 = self.ret_bps(10)
+        momentum = (
+            not self.blocked
+            and len(self.closes) >= MIN_HIST
+            and self.ema_fast is not None
+            and self.ema_fast > self.ema_slow
+            and r5 > 0
+            and r10 > 0
+        )
+        core_sig = (
+            momentum
+            and self.prev_fast is not None
+            and self.cross_age >= CORE_MIN_AGE
+            and self.spread_bps() >= CORE_SPREAD_MIN
+            and state.seq - self.last_exit_bar >= 0
+        )
+        scalp_sig = momentum and state.seq - self.last_exit_bar >= 0
+        return core_sig, scalp_sig
 
     # -- fill + position reconciliation ----------------------------------
     def process_fills(self, state, batch):
@@ -254,39 +292,14 @@ class Bot:
 
         pos = state.positions.get(SYMBOL)
         qty = pos.qty if pos is not None else 0
-        r5 = self.ret_bps(5)
-        r10 = self.ret_bps(10)
-
-        core_sig = (
-            not self.blocked
-            and len(self.closes) >= MIN_HIST
-            and self.prev_fast is not None
-            and self.cross_age >= CORE_MIN_AGE
-            and self.ema_fast > self.ema_slow
-            and self.spread_bps() >= CORE_SPREAD_MIN
-            and r5 > 0
-            and r10 > 0
-        )
-        scalp_sig = (
-            not self.blocked
-            and len(self.closes) >= MIN_HIST
-            and self.ema_fast is not None
-            and self.ema_fast > self.ema_slow
-            and r5 > 0
-            and r10 > 0
-            and state.seq - self.last_exit_bar >= 0
-        )
+        core_sig, scalp_sig = self.signals(state)
 
         # ---- exits ----
         if qty > 0:
             if close > self.high:
                 self.high = close
             if self.mode == "core":
-                cost_px = self.entry_px(state)
-                trail = close * 10000 <= self.high * (10000 - CORE_TRAIL_BPS)
-                hard = close * 10000 <= cost_px * (10000 - CORE_STOP_BPS)
-                take = close * 10000 >= cost_px * (10000 + CORE_TP_BPS)
-                if trail or hard or take:
+                if self.core_exit(close, self.entry_px(state)):
                     return [self.sell(qty, "core")]
             else:  # lone scalp slice is the whole position
                 held = state.seq - self.entry_bar
